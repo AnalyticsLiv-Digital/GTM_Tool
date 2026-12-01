@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { Tag, Zap, Database, LayoutTemplate, BarChart2, Workflow } from "lucide-react";
+import { Tag, Zap, Database, LayoutTemplate, BarChart2 } from "lucide-react";
 import { useDashboardStore } from "@/app/store/useDashboardStore";
  
 export default function QuickActions() {
@@ -40,12 +40,6 @@ export default function QuickActions() {
       icon: BarChart2,
       href: "/dashboard/healthcheck",
       accent: "#ef4444",
-    },
-    {
-      title: "Event Automation",
-      icon: Workflow,
-      href: "/dashboard/event-automation",
-      accent: "#06b6d4",
     },
   ];
 
