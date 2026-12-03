@@ -29,6 +29,12 @@ async function ensureIndexes(col: Collection<User>) {
   global._mongoIndexesEnsured = true;
 }
 
+/** Shared database handle for other collections; reuses the cached connection. */
+export async function getDb() {
+  const client = await getClientPromise();
+  return client.db(process.env.MONGODB_DB || 'gtm_tools');
+}
+
 async function users(): Promise<Collection<User>> {
   const client = await getClientPromise();
   const dbName = process.env.MONGODB_DB || 'gtm_tools';

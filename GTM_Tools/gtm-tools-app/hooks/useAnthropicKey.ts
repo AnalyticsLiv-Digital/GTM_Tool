@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import type { ClaudeModelOption } from "@/lib/claudeModels";
 
 export type AnthropicKeyStatus =
   | "unknown"
@@ -9,67 +10,121 @@ export type AnthropicKeyStatus =
   | "connected"
   | "disconnected";
 
-// The key lives in an HttpOnly cookie, so this hook only ever sees its status.
+type KeyState = {
+  status: AnthropicKeyStatus;
+  /** null until the server has answered: the page must not guess which HealthCheck to run. */
+  hasKey: boolean | null;
+  last4: string | null;
+  model: string | null;
+  models: ClaudeModelOption[];
+  error: string | null;
+};
+
+type KeyResponse = {
+  hasKey?: boolean;
+  connected?: boolean;
+  last4?: string;
+  model?: string;
+  models?: ClaudeModelOption[];
+  error?: string;
+};
+
+const URL = "/api/auth/healthcheck/verify";
+
+const fromResponse = (data: KeyResponse): KeyState => ({
+  status: !data.hasKey ? "no_key" : data.connected ? "connected" : "disconnected",
+  hasKey: Boolean(data.hasKey),
+  last4: data.last4 ?? null,
+  model: data.model ?? null,
+  models: data.models ?? [],
+  error: data.hasKey ? (data.error ?? null) : null,
+});
+
+const NO_KEY = fromResponse({ hasKey: false });
+
+// The key is stored on the server, so this hook only ever sees its status.
 export function useAnthropicKey() {
-  const [status, setStatus] = useState<AnthropicKeyStatus>("unknown");
+  const [state, setState] = useState<KeyState>({ ...NO_KEY, status: "unknown", hasKey: null });
   const [checking, setChecking] = useState(false);
 
-  const verify = useCallback(async (): Promise<boolean> => {
-    setChecking(true);
-    setStatus("checking");
+  const load = useCallback(async (): Promise<KeyState> => {
     try {
-      const res = await fetch("/api/auth/healthcheck/verify");
-      const data = await res.json();
-      const ok = res.ok && data?.connected === true;
-      setStatus(ok ? "connected" : data?.code === "no_key" || data?.code === "invalid_key" ? "no_key" : "disconnected");
-      return ok;
-    } catch {
-      setStatus("disconnected");
-      return false;
+      const res = await fetch(URL, { cache: "no-store" });
+      const data = (await res.json()) as KeyResponse;
+      if (!res.ok) throw new Error(data.error || "Could not check your Claude key.");
+      return fromResponse(data);
+    } catch (error) {
+      return {
+        ...NO_KEY,
+        status: "disconnected",
+        hasKey: null,
+        error: error instanceof Error ? error.message : "Could not check your Claude key.",
+      };
+    }
+  }, []);
+
+  const refresh = useCallback(async () => {
+    setChecking(true);
+    setState(await load());
+    setChecking(false);
+  }, [load]);
+
+  useEffect(() => {
+    let active = true;
+    void load().then((next) => {
+      if (active) setState(next);
+    });
+    return () => {
+      active = false;
+    };
+  }, [load]);
+
+  // The server verifies BEFORE storing, so a bad key is never saved.
+  const connect = useCallback(async (key: string, model?: string): Promise<{ ok: boolean; error?: string }> => {
+    setChecking(true);
+    try {
+      const res = await fetch(URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-anthropic-key": key.trim() },
+        body: JSON.stringify({ model }),
+      });
+      const data = (await res.json()) as KeyResponse;
+      if (!res.ok || !data.connected) return { ok: false, error: data.error || "Could not connect with this API key." };
+      setState(fromResponse(data));
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : "Connection failed." };
     } finally {
       setChecking(false);
     }
   }, []);
 
-  useEffect(() => {
-    void verify();
-  }, [verify]);
-
-  // The server verifies BEFORE storing, so a bad key is never saved.
-  const connect = useCallback(
-    async (key: string): Promise<{ ok: boolean; error?: string }> => {
-      const clean = key.trim();
-      setChecking(true);
-      setStatus("checking");
-      try {
-        const res = await fetch("/api/auth/healthcheck/verify", {
-          method: "POST",
-          headers: { "x-anthropic-key": clean },
-        });
-        const data = await res.json();
-        if (res.ok && data?.connected === true) {
-          setStatus("connected");
-          return { ok: true };
-        }
-        setStatus("disconnected");
-        return { ok: false, error: data?.error || "Could not connect with this API key." };
-      } catch (e) {
-        setStatus("disconnected");
-        return { ok: false, error: e instanceof Error ? e.message : "Connection failed." };
-      } finally {
-        setChecking(false);
-      }
-    },
-    []
-  );
-
-  const disconnect = useCallback(async () => {
-    setStatus("no_key");
-    await fetch("/api/auth/healthcheck/verify", { method: "DELETE" }).catch(() => null);
+  const changeModel = useCallback(async (model: string): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const res = await fetch(URL, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model }),
+      });
+      const data = (await res.json()) as KeyResponse;
+      if (!res.ok) return { ok: false, error: data.error || "Could not change the model." };
+      setState((current) => ({ ...current, model }));
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : "Could not change the model." };
+    }
   }, []);
 
-  // The server rejected the stored key and already cleared the cookie.
-  const markNoKey = useCallback(() => setStatus("no_key"), []);
+  const disconnect = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const res = await fetch(URL, { method: "DELETE" });
+      if (!res.ok) return { ok: false, error: "Could not remove the key." };
+      setState(NO_KEY);
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : "Could not remove the key." };
+    }
+  }, []);
 
-  return { status, checking, verify, connect, disconnect, markNoKey };
+  return { ...state, checking, refresh, connect, changeModel, disconnect };
 }

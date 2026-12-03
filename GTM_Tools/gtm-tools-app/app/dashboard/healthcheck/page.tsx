@@ -20,14 +20,18 @@ import {
   X,
   Trash2,
   Sparkles,
+  Filter,
+  Search,
+  RotateCcw,
 } from "lucide-react";
 
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
 import { createPortal } from "react-dom";
 import {
+  createContext,
+  useContext,
   useEffect,
-  useRef,
   useState,
   type ReactNode,
   type MouseEvent as ReactMouseEvent,
@@ -37,6 +41,9 @@ import {
 import type { AffectedItem, HealthCheckResult } from "@/lib/healthcheck/types";
 import { useDashboardStore } from "@/app/store/useDashboardStore";
 import { useDashboardActions } from "@/hooks/useDashboardActions";
+import { useAnthropicKey } from "@/hooks/useAnthropicKey";
+import { useClaudeAudit } from "@/hooks/useClaudeAudit";
+import { ApiKeyModal, ClaudeKeyButton } from "@/app/dashboard/components/ApiKeyModal";
 
 
 type HealthCheckCounts = { tags: number; triggers: number; variables: number };
@@ -72,6 +79,10 @@ type HealthCheckReport = {
   failedCount: number;
   counts?: HealthCheckCounts;
   results: HealthCheckResult[];
+  /** Set on reports produced with the user's own Claude key. */
+  source?: "claude";
+  model?: string;
+  warnings?: string[];
 };
 
 type HealthCheckApiResponse = {
@@ -223,18 +234,8 @@ function rowHasDetail(result: HealthCheckResult): boolean {
   );
 }
 
-/* =====================================================
-   CLAUDE AUDIT RESULT
-   The text is written by Claude on the server (/api/healthcheck/audit).
-===================================================== */
-
-const AUDIT_CLEAR_AFTER_MS = 10 * 60 * 1000; // result clears after 10 minutes
-
 /** Longest URL-encoded prompt put in the Claude link. Longer prompts are copied to the clipboard instead. */
 const CLAUDE_PREFILL_MAX_ENCODED_LENGTH = 7500;
-
-/** Set NEXT_PUBLIC_ENABLE_IN_PAGE_AUDIT=true (and ANTHROPIC_API_KEY on the server) to show the in-page audit button. */
-const IN_PAGE_AUDIT_ENABLED = process.env.NEXT_PUBLIC_ENABLE_IN_PAGE_AUDIT === "true";
 
 function ClaudeNoticeBanner({
   notice,
@@ -281,33 +282,50 @@ function ClaudeNoticeBanner({
   );
 }
 
-function ClaudeResultPanel({
-  result,
-  onClear,
+function HealthSectionHeader({
+  title,
+  badge,
+  subtitle,
+  size = "sm",
+  as = "h3",
 }: {
-  result: string;
-  onClear: () => void;
+  title: string;
+  badge?: string;
+  subtitle?: string;
+  size?: "sm" | "lg";
+  as?: "h2" | "h3";
 }) {
+  const Heading = as;
+  const barHeight = size === "lg" ? "h-6" : "h-[18px]";
+  const titleSize =
+    size === "lg"
+      ? "text-[22px] md:text-[26px] tracking-[-0.02em]"
+      : "text-[16px] tracking-[-0.015em]";
+
   return (
-    <div className="mt-5 rounded-xl border border-line bg-card-hi p-5">
-      <div className="flex items-start justify-between gap-4">
-        <div>
-          <h3 className="text-[15px] font-semibold text-fg">Claude audit</h3>
-          <p className="mt-1 text-[12px] text-muted">
-            Not saved. Clears automatically after 10 minutes.
-          </p>
+    <div className="min-w-0">
+      <div className="flex items-center gap-2.5">
+        <span
+          className={`w-[3.5px] shrink-0 rounded-full bg-accent ${barHeight}`}
+          aria-hidden="true"
+        />
+        <Heading className={`font-bold leading-tight text-fg ${titleSize}`}>
+          {title}
+        </Heading>
+      </div>
+
+      {(badge || subtitle) && (
+        <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
+          {badge && (
+            <span className="inline-flex items-center rounded-full border border-line bg-card px-3 py-0.5 text-[12px] font-medium text-muted">
+              {badge}
+            </span>
+          )}
+          {subtitle && (
+            <p className="text-[13px] leading-snug text-muted">{subtitle}</p>
+          )}
         </div>
-        <button
-          type="button"
-          onClick={onClear}
-          className="btn-secondary px-3! py-1.5! text-[11.5px]"
-        >
-          Clear
-        </button>
-      </div>
-      <div className="mt-4 whitespace-pre-wrap text-[13px] leading-relaxed text-fg">
-        {result}
-      </div>
+      )}
     </div>
   );
 }
@@ -343,6 +361,13 @@ function isReadOnlyAccess(): boolean {
   );
 }
 
+/** True inside a Claude report: AI findings are not trusted enough to delete from. */
+const ClaudeReportContext = createContext(false);
+
+function useCanDelete(): boolean {
+  return !useContext(ClaudeReportContext) && !isReadOnlyAccess();
+}
+
 /* =====================================================
    PAGE
 ===================================================== */
@@ -353,8 +378,9 @@ export default function HealthCheckPage() {
 
   const [loading, setLoading] = useState(false);
   const [claudeLoading, setClaudeLoading] = useState(false);
-  const [auditLoading, setAuditLoading] = useState(false);
-  const [report, setReport] = useState<HealthCheckReport | null>(null);
+  const [ruleReport, setRuleReport] = useState<HealthCheckReport | null>(null);
+  const [lastScannedAt, setLastScannedAt] = useState<number | null>(null);
+  const [elapsedMinutes, setElapsedMinutes] = useState(0);
   const [claudeNotice, setClaudeNotice] = useState<string | null>(null);
   const [claudeError, setClaudeError] = useState<string | null>(null);
   const [pendingClaudePrompt, setPendingClaudePrompt] = useState<string | null>(null);
@@ -368,21 +394,49 @@ export default function HealthCheckPage() {
     }
   }, [store.selectedAccountId, store.selectedContainerId, store.selectedWorkspaceId, fetchWorkspaces]);
 
-  /* Claude's audit result, shown in the UI and cleared automatically. */
-  const [claudeResult, setClaudeResult] = useState<string | null>(null);
-  const auditTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /* ---------- USER'S OWN CLAUDE KEY ---------- */
 
-  useEffect(
-    () => () => {
-      if (auditTimer.current) clearTimeout(auditTimer.current);
-    },
-    []
-  );
+  const claudeKey = useAnthropicKey();
+  const [keyModalOpen, setKeyModalOpen] = useState(false);
+  const [keyNotice, setKeyNotice] = useState<string | null>(null);
 
-  const clearAudit = () => {
-    if (auditTimer.current) clearTimeout(auditTimer.current);
-    setClaudeResult(null);
+  const openKeyModal = (notice: string | null = null) => {
+    setKeyNotice(notice);
+    setKeyModalOpen(true);
   };
+
+  const claudeAudit = useClaudeAudit({
+    accountId: store.selectedAccountId,
+    containerId: store.selectedContainerId,
+    workspaceId: store.selectedWorkspaceId,
+    enabled: claudeKey.hasKey === true,
+    onKeyProblem: openKeyModal,
+  });
+
+  /* With a saved key the page shows only Claude's results; without one, only the rule scan. */
+  const usingClaude = claudeKey.hasKey === true;
+  const report: HealthCheckReport | null = usingClaude ? claudeAudit.report : ruleReport;
+  const running = usingClaude ? claudeAudit.running : loading;
+  const runBlocked = running || claudeKey.hasKey === null;
+  const scannedAt = usingClaude ? claudeAudit.reportAt : lastScannedAt;
+  const auditError = usingClaude ? claudeAudit.error : null;
+
+  useEffect(() => {
+    if (!scannedAt) return;
+    const updateElapsed = () => {
+      setElapsedMinutes(Math.max(0, Math.floor((Date.now() - scannedAt) / 60_000)));
+    };
+    updateElapsed();
+    const id = setInterval(updateElapsed, 30_000);
+    return () => clearInterval(id);
+  }, [scannedAt]);
+
+  const lastUpdatedLabel =
+    scannedAt === null
+      ? "Ready"
+      : elapsedMinutes === 0
+        ? "Updated just now"
+        : `Updated ${elapsedMinutes} min ago`;
 
   /* ---------- RUN FUNCTIONAL HEALTH CHECK ---------- */
 
@@ -390,6 +444,9 @@ export default function HealthCheckPage() {
     setClaudeError(null);
     setClaudeNotice(null);
     setPageError(null);
+
+    // Never guess which check to run before the key status is known.
+    if (claudeKey.hasKey === null) return;
 
     let ids = getSelectedIds();
     if (!ids) {
@@ -405,15 +462,18 @@ export default function HealthCheckPage() {
       return;
     }
 
+    // With the user's key saved, the Claude audit is the only thing this button calls.
+    if (claudeKey.hasKey) {
+      await claudeAudit.start(ids);
+      return;
+    }
+
     try {
       setLoading(true);
       const normalized = await fetchReport(ids);
-      setReport(normalized);
-
-      /* A fresh scan means the previous Claude audit and notice are out of date. */
-      clearAudit();
-      setClaudeNotice(null);
-      setClaudeError(null);
+      setRuleReport(normalized);
+      setLastScannedAt(Date.now());
+      setElapsedMinutes(0);
 
     } catch (error) {
       console.error("[HealthCheck] Run failed:", error);
@@ -591,47 +651,6 @@ export default function HealthCheckPage() {
       setClaudeError(error instanceof Error ? error.message : "Could not load the container JSON.");
     } finally {
       setClaudeLoading(false);
-    }
-  };
-
-  /* ---------- OPTIONAL: CLAUDE AUDIT SHOWN IN THE PAGE (needs ANTHROPIC_API_KEY on the server) ---------- */
-
-  const handleInPageAudit = async () => {
-    if (auditLoading || !store.selectedWorkspaceId) return;
-
-    setAuditLoading(true);
-    setClaudeError(null);
-    setClaudeNotice(null);
-    clearAudit();
-
-    try {
-      const ids = getSelectedIds();
-      if (!ids) throw new Error("Select an account, container, and workspace before running the audit.");
-      const currentReport = report ?? await fetchReport(ids);
-      if (!report) setReport(currentReport);
-
-      const res = await fetch("/api/healthcheck/audit", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ healthReport: currentReport }),
-      });
-      const data = (await res.json().catch(() => null)) as
-        | { success?: boolean; reply?: string; error?: string }
-        | null;
-      if (!res.ok || !data?.success || !data.reply) {
-        throw new Error(
-          data?.error ||
-          `Claude could not complete the audit (the server answered ${res.status}${res.statusText ? " " + res.statusText : ""}). Check that /api/healthcheck/audit exists and is deployed.`
-        );
-      }
-
-      setClaudeResult(data.reply);
-      if (auditTimer.current) clearTimeout(auditTimer.current);
-      auditTimer.current = setTimeout(() => setClaudeResult(null), AUDIT_CLEAR_AFTER_MS);
-    } catch (error) {
-      setClaudeError(error instanceof Error ? error.message : "Could not run the Claude audit.");
-    } finally {
-      setAuditLoading(false);
     }
   };
 
@@ -869,8 +888,50 @@ export default function HealthCheckPage() {
 
   /* ---------- RENDER ---------- */
 
+  const keyButton = (className: string) => (
+    <ClaudeKeyButton
+      hasKey={usingClaude}
+      connected={claudeKey.status === "connected"}
+      model={claudeKey.model}
+      onClick={() => openKeyModal(claudeKey.error)}
+      className={className}
+    />
+  );
+
+  const claudeStatus = (
+    <>
+      {claudeKey.hasKey === null && claudeKey.status === "disconnected" && (
+        <p className="mt-3 text-[12.5px] text-(--danger)">
+          {claudeKey.error}{" "}
+          <button type="button" onClick={() => void claudeKey.refresh()} className="underline">
+            Retry
+          </button>
+        </p>
+      )}
+      {usingClaude && claudeAudit.running && (
+        <p role="status" className="mt-3 text-[12.5px] text-muted">
+          {claudeAudit.stage}… This runs in the background, so you can leave the page and come back.
+        </p>
+      )}
+    </>
+  );
+
   return (
     <div>
+      <ApiKeyModal
+        open={keyModalOpen}
+        notice={keyNotice}
+        checking={claudeKey.checking}
+        hasKey={usingClaude}
+        last4={claudeKey.last4}
+        model={claudeKey.model}
+        models={claudeKey.models}
+        onConnect={claudeKey.connect}
+        onChangeModel={claudeKey.changeModel}
+        onRemove={claudeKey.disconnect}
+        onClose={() => setKeyModalOpen(false)}
+      />
+
       {/* HERO */}
 
       {!report && (
@@ -895,10 +956,10 @@ export default function HealthCheckPage() {
               <button
                 type="button"
                 onClick={handleRunHealthCheck}
-                disabled={loading || !store.selectedWorkspaceId}
+                disabled={runBlocked || !store.selectedWorkspaceId}
                 className="btn-primary px-5! py-2.5! disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                {loading ? (
+                {running ? (
                   <>
                     <Loader2 size={14} className="animate-spin" />
                     Running…
@@ -910,6 +971,8 @@ export default function HealthCheckPage() {
                   </>
                 )}
               </button>
+
+              {keyButton("px-5! py-2.5!")}
 
               <button
                 type="button"
@@ -929,33 +992,17 @@ export default function HealthCheckPage() {
                   </>
                 )}
               </button>
-
-              {IN_PAGE_AUDIT_ENABLED && (
-                <button
-                  type="button"
-                  onClick={handleInPageAudit}
-                  disabled={auditLoading || !store.selectedWorkspaceId}
-                  className="btn-secondary px-5! py-2.5! disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  {auditLoading ? (
-                    <>
-                      <Loader2 size={14} className="animate-spin" />
-                      Claude is auditing…
-                    </>
-                  ) : (
-                    "Claude AI Audit"
-                  )}
-                </button>
-              )}
             </div>
 
             {!store.selectedWorkspaceId && (
               <p className="mt-4 text-[12.5px] text-(--warn)">Select a workspace before running the audit.</p>
             )}
 
-            {pageError && (
+            {claudeStatus}
+
+            {(pageError || auditError) && (
               <div className="mt-5 px-4 py-3 rounded-lg border border-(--danger)/25 bg-(--danger)/8 text-(--danger) text-[13px]">
-                {pageError}
+                {pageError || auditError}
               </div>
             )}
 
@@ -1004,17 +1051,27 @@ export default function HealthCheckPage() {
             <div className="p-6 md:p-7">
               <div className="flex flex-col gap-6 md:flex-row md:items-center md:justify-between">
                 <div className="min-w-0">
-                  <p className="mb-2 font-mono text-[10.5px] uppercase tracking-[0.18em] text-faint">HealthCheck report</p>
-
-                  <h2 className="text-[24px] font-semibold tracking-[-0.02em] text-fg md:text-[28px]">Container audit</h2>
-
-                  <p className="mt-1.5 text-[13.5px] text-muted">
-                    {report.score >= 80
-                      ? "Your container is in good shape."
-                      : report.score >= 50
-                        ? "A few things need attention."
-                        : "Several issues need attention."}
-                  </p>
+                  <HealthSectionHeader
+                    as="h2"
+                    size="lg"
+                    title="Container audit"
+                    badge={
+                      [
+                        report.source === "claude" ? `Audited by Claude · ${report.model}` : "HealthCheck report",
+                        store.selectedContainerName || null,
+                        store.selectedWorkspaceName || null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")
+                    }
+                    subtitle={`${
+                      report.score >= 80
+                        ? "Your container is in good shape"
+                        : report.score >= 50
+                          ? "A few things need attention"
+                          : "Several issues need attention"
+                    } · ${report.results.length} rules evaluated.`}
+                  />
 
                   <div className="mt-4 flex flex-wrap gap-2">
                     <StatChip label="Passed" value={report.passedCount} color="var(--accent)" />
@@ -1031,22 +1088,17 @@ export default function HealthCheckPage() {
               </div>
 
               <div className="mt-6 flex flex-wrap items-center gap-2 border-t border-line pt-5">
-                <button type="button" onClick={handleRunHealthCheck} disabled={loading} className="btn-secondary py-2! disabled:opacity-50">
-                  <RefreshCw size={13} className={loading ? "animate-spin" : ""} />
-                  {loading ? "Refreshing…" : "Refresh"}
+                <button type="button" onClick={handleRunHealthCheck} disabled={runBlocked} className="btn-secondary py-2! disabled:opacity-50">
+                  <RefreshCw size={13} className={running ? "animate-spin" : ""} />
+                  {running ? "Refreshing…" : "Refresh"}
                 </button>
+
+                {keyButton("py-2!")}
 
                 <button type="button" onClick={handleOpenInClaude} disabled={claudeLoading} className="btn-secondary py-2! disabled:opacity-50 disabled:cursor-not-allowed">
                   {claudeLoading ? <Loader2 size={13} className="animate-spin" /> : <ExternalLink size={13} />}
                   {claudeLoading ? "Loading JSON…" : "Open in Claude"}
                 </button>
-
-                {IN_PAGE_AUDIT_ENABLED && (
-                  <button type="button" onClick={handleInPageAudit} disabled={auditLoading} className="btn-secondary py-2! disabled:opacity-50">
-                    {auditLoading ? <Loader2 size={13} className="animate-spin" /> : null}
-                    {auditLoading ? "Claude is auditing…" : "Claude AI Audit"}
-                  </button>
-                )}
 
                 <button type="button" onClick={handleDownloadPDF} className="btn-primary ml-auto py-2!">
                   <Download size={13} />
@@ -1054,6 +1106,11 @@ export default function HealthCheckPage() {
                 </button>
               </div>
 
+              {claudeStatus}
+              {report.warnings?.map((warning) => (
+                <p key={warning} className="mt-2 text-[12.5px] text-(--warn)">{warning}</p>
+              ))}
+              {auditError && <p className="mt-3 text-[12.5px] text-(--danger)">{auditError}</p>}
               {pageError && <p className="mt-3 text-[12.5px] text-(--danger)">{pageError}</p>}
               {claudeError && <p className="mt-3 text-[12.5px] text-(--danger)">{claudeError}</p>}
               {claudeNotice && (
@@ -1065,17 +1122,13 @@ export default function HealthCheckPage() {
                   className="mt-3 px-3 py-2 text-[12.5px]"
                 />
               )}
-
-              {/* CLAUDE AUDIT RESULT: appears when the optional in-page Claude AI Audit finishes */}
-              {claudeResult && (
-                <ClaudeResultPanel result={claudeResult} onClear={clearAudit} />
-              )}
             </div>
           </div>
 
           {/* BODY */}
 
           <div className="p-6 md:p-7">
+            <ClaudeReportContext.Provider value={report.source === "claude"}>
             <CompactHealthCheckSummary
               report={report}
               selection={{
@@ -1091,6 +1144,7 @@ export default function HealthCheckPage() {
               results={report.results}
               passedCount={report.passedCount}
               failedCount={report.failedCount}
+              lastUpdatedLabel={lastUpdatedLabel}
               selection={{
                 accountId: store.selectedAccountId,
                 containerId: store.selectedContainerId,
@@ -1099,6 +1153,7 @@ export default function HealthCheckPage() {
               onDeleted={handleRunHealthCheck}
               onFixWithAI={handleFixWithAI}
             />
+            </ClaudeReportContext.Provider>
 
             {/* NOTE */}
 
@@ -1106,7 +1161,7 @@ export default function HealthCheckPage() {
               <AlertTriangle size={15} className="text-(--warn) mt-0.5 shrink-0" />
 
               <p className="text-[13px] text-muted leading-relaxed">
-                <span className="font-medium text-fg">Note:</span> This report is based on best-practice GTM rules and automated scanning. Always validate in
+                <span className="font-medium text-fg">Note:</span> {report.source === "claude" ? "This report was written by Claude and can contain mistakes." : "This report is based on best-practice GTM rules and automated scanning."} Always validate in
                 Preview Mode before publishing.
               </p>
             </div>
@@ -1358,7 +1413,7 @@ function CompactHealthCheckSummary({
     .filter((rule) => !rule.passed)
     .sort((a, b) => (SEVERITY_ORDER[a.severity] ?? 3) - (SEVERITY_ORDER[b.severity] ?? 3));
   const passed = report.results.filter((rule) => rule.passed);
-  const readOnly = isReadOnlyAccess();
+  const readOnly = !useCanDelete();
 
   return (
     <div className="mb-8 space-y-5">
@@ -1379,8 +1434,12 @@ function CompactHealthCheckSummary({
 
       {/* NEEDS ATTENTION */}
       <div className="overflow-hidden rounded-xl border border-line bg-card">
-        <div className="flex items-center justify-between border-b border-line px-4 py-3">
-          <h3 className="text-[14px] font-semibold text-fg">Needs attention</h3>
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-line px-4 py-3.5">
+          <HealthSectionHeader
+            title="Needs attention"
+            badge={`${failed.length} ${failed.length === 1 ? "issue" : "issues"}`}
+            subtitle="Prioritized by severity · review affected items and remediations."
+          />
           <span className="rounded-full border border-(--danger)/20 bg-(--danger)/10 px-2.5 py-0.5 font-mono text-[11.5px] text-(--danger)">
             {failed.length}
           </span>
@@ -1813,7 +1872,7 @@ function DeleteAffectedItemsModal({
 
   const allKeys = assets.map((asset) => `${asset.resourceType}:${asset.id ?? itemName(asset.item)}`);
   const allSelected = allKeys.length > 0 && allKeys.every((key) => selected.has(key));
-  const readOnly = isReadOnlyAccess();
+  const readOnly = !useCanDelete();
 
   const assetSelection = (
     <>
@@ -1976,11 +2035,15 @@ function DeleteAffectedItemsModal({
 }
 
 type TableFilter = "all" | "failed" | "passed";
+type SeverityFilter = "all" | "HIGH" | "MEDIUM" | "LOW";
+type ResourceFilter = "all" | "tags" | "triggers" | "variables";
+type SortOption = "default" | "severity" | "affected";
 
 function HealthCheckTable({
   results,
   passedCount,
   failedCount,
+  lastUpdatedLabel,
   selection,
   onDeleted,
   onFixWithAI,
@@ -1988,20 +2051,84 @@ function HealthCheckTable({
   results: HealthCheckResult[];
   passedCount: number;
   failedCount: number;
+  lastUpdatedLabel: string;
   selection: GtmSelection;
   onDeleted: () => Promise<void>;
   onFixWithAI: HealthCheckFixHandler;
 }) {
   const [filter, setFilter] = useState<TableFilter>("all");
+  const [severityFilter, setSeverityFilter] = useState<SeverityFilter>("all");
+  const [resourceFilter, setResourceFilter] = useState<ResourceFilter>("all");
+  const [sortBy, setSortBy] = useState<SortOption>("default");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [showFilters, setShowFilters] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [fixRule, setFixRule] = useState<HealthCheckResult | null>(null);
   const [deleteRule, setDeleteRule] = useState<HealthCheckResult | null>(null);
 
-  const filtered = results.filter((result) => {
-    if (filter === "failed") return !result.passed;
-    if (filter === "passed") return result.passed;
-    return true;
-  });
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+
+  const filtered = results
+    .filter((result) => {
+      if (filter === "failed" && result.passed) return false;
+      if (filter === "passed" && !result.passed) return false;
+      if (severityFilter !== "all" && result.severity !== severityFilter) return false;
+
+      if (resourceFilter === "tags" && !(result.affectedTags?.length || result.passedTags?.length || result.passedCounts?.tags)) {
+        return false;
+      }
+      if (resourceFilter === "triggers" && !(result.affectedTriggers?.length || result.passedTriggers?.length || result.passedCounts?.triggers)) {
+        return false;
+      }
+      if (resourceFilter === "variables" && !(result.affectedVariables?.length || result.passedVariables?.length || result.passedCounts?.variables)) {
+        return false;
+      }
+
+      if (normalizedQuery) {
+        const haystack = [
+          result.id,
+          result.title,
+          result.description,
+          result.recommendation,
+          ...(result.affectedTags?.map(itemName) ?? []),
+          ...(result.affectedTriggers?.map(itemName) ?? []),
+          ...(result.affectedVariables?.map(itemName) ?? []),
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        if (!haystack.includes(normalizedQuery)) return false;
+      }
+
+      return true;
+    })
+    .sort((a, b) => {
+      if (sortBy === "severity") {
+        const diff = (SEVERITY_ORDER[a.severity] ?? 3) - (SEVERITY_ORDER[b.severity] ?? 3);
+        if (diff !== 0) return diff;
+      } else if (sortBy === "affected") {
+        const diff = affectedItemCount(b) - affectedItemCount(a);
+        if (diff !== 0) return diff;
+      }
+      return 0;
+    });
+
+  const extraFilterCount =
+    (resourceFilter !== "all" ? 1 : 0) + (sortBy !== "default" ? 1 : 0);
+  const hasAnyFilter =
+    filter !== "all" ||
+    severityFilter !== "all" ||
+    resourceFilter !== "all" ||
+    sortBy !== "default" ||
+    Boolean(normalizedQuery);
+
+  const resetFilters = () => {
+    setFilter("all");
+    setSeverityFilter("all");
+    setResourceFilter("all");
+    setSortBy("default");
+    setSearchQuery("");
+  };
 
   const toggleRow = (result: HealthCheckResult) => {
     if (!rowHasDetail(result)) return;
@@ -2012,40 +2139,192 @@ function HealthCheckTable({
     key: TableFilter;
     label: string;
     count: number;
-    tone: "neutral" | "danger" | "accent";
   }[] = [
-      { key: "all", label: "All", count: results.length, tone: "neutral" },
-      { key: "failed", label: "Failed", count: failedCount, tone: "danger" },
-      { key: "passed", label: "Passed", count: passedCount, tone: "accent" },
-    ];
+    { key: "all", label: "All checks", count: results.length },
+    { key: "failed", label: "Failed", count: failedCount },
+    { key: "passed", label: "Passed", count: passedCount },
+  ];
 
   return (
     <div>
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-        <h3 className="text-[14px] font-semibold text-fg">All checks</h3>
+      <div className="mb-4">
+        <HealthSectionHeader
+          title="All checks"
+          badge={`${results.length} rules · ${passedCount} passed`}
+          subtitle="Complete rule breakdown across tags, triggers, and variables."
+        />
+      </div>
 
-        <div className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-line bg-card-hi p-1">
-          {tabs.map((tab) => {
-            const active = filter === tab.key;
-            const base = "inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12.5px] font-medium transition-colors";
-            const activeClass = tab.tone === "danger" ? "bg-(--danger)/10 text-(--danger)" : tab.tone === "accent" ? "bg-accent-soft text-accent" : "bg-card text-fg shadow-sm";
-            const idleClass = "text-muted hover:text-fg";
+      {/* FILTER BAR */}
+      <div className="mb-4 rounded-2xl border border-[#e5e7eb] bg-white px-4 py-3.5 shadow-[0_1px_3px_rgba(16,24,40,0.05)] dark:border-line dark:bg-card">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          {/* LEFT: SEGMENTED STATUS TABS + LABELED INPUTS */}
+          <div className="flex flex-wrap items-end gap-4">
+            <div className="inline-flex flex-wrap items-center gap-0.5 rounded-xl bg-[#f3f4f6] p-1 dark:bg-card-hi">
+              {tabs.map((tab) => {
+                const active = filter === tab.key;
+                return (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    onClick={() => setFilter(tab.key)}
+                    className={`inline-flex items-center gap-1.5 rounded-[10px] px-3.5 py-1.5 text-[13px] transition-all ${
+                      active
+                        ? "bg-white font-semibold text-[#1b4332] shadow-[0_1px_3px_rgba(16,24,40,0.08)] dark:bg-card dark:text-accent"
+                        : "font-medium text-[#6b7280] hover:text-[#111827] dark:text-muted dark:hover:text-fg"
+                    }`}
+                  >
+                    <span>{tab.label}</span>
+                    <span className="text-[11.5px] font-normal opacity-65">
+                      {tab.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
 
-            return (
-              <button
-                key={tab.key}
-                type="button"
-                onClick={() => setFilter(tab.key)}
-                className={`${base} ${active ? activeClass : idleClass}`}
+            <div className="min-w-48 flex-1 sm:flex-initial">
+              <label
+                htmlFor="hc-search-rules"
+                className="mb-1 block text-[10.5px] font-semibold uppercase tracking-[0.06em] text-[#6b7280] dark:text-faint"
               >
-                {tab.label}
-                <span className="font-mono text-[11px] opacity-70">
-                  {tab.count}
+                Search
+              </label>
+              <div className="relative">
+                <Search
+                  size={13}
+                  className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[#6b7280] dark:text-faint"
+                />
+                <input
+                  id="hc-search-rules"
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Rule ID, title, or item…"
+                  className="h-[38px] w-full rounded-xl border border-[#e5e7eb] bg-white pl-8 pr-3 text-[13px] text-[#111827] shadow-[0_1px_2px_rgba(16,24,40,0.03)] placeholder:text-[#9ca3af] focus:border-[#1b4332] focus:outline-none dark:border-line dark:bg-card dark:text-fg dark:placeholder:text-faint dark:focus:border-accent sm:w-52"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label
+                htmlFor="hc-severity-filter"
+                className="mb-1 block text-[10.5px] font-semibold uppercase tracking-[0.06em] text-[#6b7280] dark:text-faint"
+              >
+                Severity
+              </label>
+              <select
+                id="hc-severity-filter"
+                value={severityFilter}
+                onChange={(e) => setSeverityFilter(e.target.value as SeverityFilter)}
+                className="h-[38px] rounded-xl border border-[#e5e7eb] bg-white px-3 text-[13px] text-[#111827] shadow-[0_1px_2px_rgba(16,24,40,0.03)] focus:border-[#1b4332] focus:outline-none dark:border-line dark:bg-card dark:text-fg dark:focus:border-accent"
+              >
+                <option value="all">All severities</option>
+                <option value="HIGH">High</option>
+                <option value="MEDIUM">Medium</option>
+                <option value="LOW">Low</option>
+              </select>
+            </div>
+          </div>
+
+          {/* RIGHT: STATUS INDICATOR + FILTERS BUTTON */}
+          <div className="flex items-center gap-3.5 sm:ml-auto">
+            <span className="inline-flex items-center gap-1.5 text-[12px] text-[#6b7280] dark:text-muted">
+              <span
+                className="h-2 w-2 rounded-full bg-[#10b981]"
+                aria-hidden="true"
+              />
+              <span>{lastUpdatedLabel}</span>
+              <span className="text-[#d1d5db] dark:text-faint">·</span>
+              <span className="font-medium text-[#374151] dark:text-fg">
+                {filtered.length}/{results.length}
+              </span>
+            </span>
+
+            <button
+              type="button"
+              onClick={() => setShowFilters((prev) => !prev)}
+              aria-expanded={showFilters}
+              className={`inline-flex h-[38px] items-center gap-2 rounded-xl border px-3.5 text-[13px] font-medium shadow-[0_1px_2px_rgba(16,24,40,0.04)] transition-colors ${
+                showFilters || extraFilterCount > 0
+                  ? "border-[#1b4332]/35 bg-[#1b4332]/5 text-[#1b4332] dark:border-accent/40 dark:bg-accent-soft dark:text-accent"
+                  : "border-[#e5e7eb] bg-white text-[#374151] hover:bg-[#f9fafb] dark:border-line dark:bg-card dark:text-fg dark:hover:bg-card-hi"
+              }`}
+            >
+              <Filter size={14} className="opacity-75" />
+              <span>Filters</span>
+              {extraFilterCount > 0 && (
+                <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[#1b4332] px-1 font-mono text-[10px] font-semibold text-white dark:bg-accent dark:text-accent-on">
+                  {extraFilterCount}
                 </span>
-              </button>
-            );
-          })}
+              )}
+            </button>
+          </div>
         </div>
+
+        {/* EXPANDABLE SECONDARY FILTERS */}
+        {showFilters && (
+          <div className="mt-3.5 flex flex-wrap items-center justify-between gap-3 border-t border-[#e5e7eb] pt-3 dark:border-line">
+            <div className="flex flex-wrap items-center gap-4">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="mr-1 text-[10.5px] font-semibold uppercase tracking-[0.06em] text-[#6b7280] dark:text-faint">
+                  Resource
+                </span>
+                {(
+                  [
+                    { key: "all", label: "All" },
+                    { key: "tags", label: "Tags" },
+                    { key: "triggers", label: "Triggers" },
+                    { key: "variables", label: "Variables" },
+                  ] as const
+                ).map((item) => {
+                  const active = resourceFilter === item.key;
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => setResourceFilter(item.key)}
+                      className={`rounded-full border px-3 py-1 text-[12px] font-medium transition-colors ${
+                        active
+                          ? "border-[#1b4332]/35 bg-[#1b4332]/8 text-[#1b4332] dark:border-accent/40 dark:bg-accent-soft dark:text-accent"
+                          : "border-[#e5e7eb] bg-white text-[#6b7280] hover:text-[#111827] dark:border-line dark:bg-card dark:text-muted dark:hover:text-fg"
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span className="text-[10.5px] font-semibold uppercase tracking-[0.06em] text-[#6b7280] dark:text-faint">
+                  Sort
+                </span>
+                <select
+                  aria-label="Sort checks"
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as SortOption)}
+                  className="h-8 rounded-xl border border-[#e5e7eb] bg-white px-2.5 text-[12px] text-[#111827] focus:border-[#1b4332] focus:outline-none dark:border-line dark:bg-card dark:text-fg dark:focus:border-accent"
+                >
+                  <option value="default">Default order</option>
+                  <option value="severity">Severity (High first)</option>
+                  <option value="affected">Most affected</option>
+                </select>
+              </div>
+            </div>
+
+            {hasAnyFilter && (
+              <button
+                type="button"
+                onClick={resetFilters}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#e5e7eb] bg-white px-3 py-1 text-[12px] font-medium text-[#6b7280] transition-colors hover:bg-[#f9fafb] hover:text-[#111827] dark:border-line dark:bg-card dark:text-muted dark:hover:bg-card-hi dark:hover:text-fg"
+              >
+                <RotateCcw size={12} />
+                Reset
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="overflow-hidden rounded-xl border border-line">
@@ -2145,6 +2424,8 @@ function FragmentRow({
   onFix: () => void;
   onDelete: () => void;
 }) {
+  const canDelete = useCanDelete();
+
   return (
     <>
       <tr
@@ -2209,7 +2490,7 @@ function FragmentRow({
                 </button>
               )}
               {!result.recommendation &&
-                !isReadOnlyAccess() &&
+                canDelete &&
                 getRuleAffectedAssets(result).some((asset) => asset.id) && (
                   <button
                     type="button"

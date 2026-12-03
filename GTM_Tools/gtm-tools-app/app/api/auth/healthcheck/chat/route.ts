@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import Anthropic from "@anthropic-ai/sdk";
+import { getSessionUser } from "@/lib/sessionUser";
 
 const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
@@ -7,6 +8,11 @@ type ChatMessage = { role: "user" | "assistant"; content: string };
 
 export async function POST(req: NextRequest) {
   try {
+    // This route spends the server's API key, so it needs a signed-in user.
+    if (!(await getSessionUser())) {
+      return NextResponse.json({ success: false, error: "Please sign in again." }, { status: 401 });
+    }
+
     const body = await req.json();
     const { healthReport, claudeText, messages } = body as {
       healthReport: unknown;
